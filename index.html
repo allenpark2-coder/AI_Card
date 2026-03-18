@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>SRS 單字學習卡 App</title>
 
+  <!-- PWA -->
+  <link rel="manifest" href="manifest.json">
+  <meta name="theme-color" content="#4f46e5">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="單字卡">
+  <link rel="apple-touch-icon" href="icons/icon.svg">
+
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://unpkg.com/@phosphor-icons/web"></script>
   <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
@@ -87,6 +95,15 @@
       return cardList.filter(c => !c.dueDate || c.dueDate <= t);
     };
 
+    // 伺服器上的 CSV 清單
+    const SERVER_CSVS = [
+      { label: '全部單字（合併）', files: ['flashcards_1.csv','flashcards_2.csv','flashcards_3.csv','flashcards_4.csv'] },
+      { label: 'flashcards_1.csv', files: ['flashcards_1.csv'] },
+      { label: 'flashcards_2.csv', files: ['flashcards_2.csv'] },
+      { label: 'flashcards_3.csv', files: ['flashcards_3.csv'] },
+      { label: 'flashcards_4.csv', files: ['flashcards_4.csv'] },
+    ];
+
     const App = () => {
       const [cards, setCards] = useState(() => loadState('srs_cards', []));
 
@@ -95,9 +112,7 @@
         if (savedCards.length === 0) return [];
         const t = today();
         const lastDate = localStorage.getItem('srs_lastDate');
-        // 同一天：恢復上次 session 的 queue（保留 Again 卡的位置）
         if (lastDate === t) return loadState('srs_reviewQueue', buildInitialQueue(savedCards));
-        // 新的一天：重新計算到期卡片
         return buildInitialQueue(savedCards);
       });
 
@@ -107,6 +122,7 @@
       });
       const [stats, setStats] = useState(() => loadState('srs_stats', { again: 0, hard: 0, good: 0, easy: 0 }));
       const [showInfo, setShowInfo] = useState(false);
+      const [loadingServer, setLoadingServer] = useState(false);
 
       const fileInputRef = useRef(null);
 
@@ -189,19 +205,68 @@
         event.target.value = null;
       };
 
+      // 從伺服器載入 CSV
+      const loadFromServer = async (csvEntry) => {
+        setLoadingServer(true);
+        try {
+          const texts = await Promise.all(
+            csvEntry.files.map(f => fetch(f).then(r => r.text()))
+          );
+          const allParsed = texts.flatMap(text => parseCSV(text));
+          if (allParsed.length === 0) { alert('載入失敗，找不到單字資料'); return; }
+
+          const existingCards = loadState('srs_cards', []);
+          const existingMap = {};
+          existingCards.forEach(c => { existingMap[c.front] = c; });
+
+          const mergedCards = allParsed.map(card => {
+            const ex = existingMap[card.front];
+            return ex
+              ? { ...card, easeFactor: ex.easeFactor ?? 2.5, interval: ex.interval ?? 0, repetitions: ex.repetitions ?? 0, dueDate: ex.dueDate ?? null }
+              : { ...card, easeFactor: 2.5, interval: 0, repetitions: 0, dueDate: null };
+          });
+
+          setCards(mergedCards);
+          setReviewQueue(buildInitialQueue(mergedCards));
+          setStats({ again: 0, hard: 0, good: 0, easy: 0 });
+          setFileName(csvEntry.label);
+          setIsFlipped(false);
+        } catch (err) {
+          alert('載入失敗：' + err.message);
+        } finally {
+          setLoadingServer(false);
+        }
+      };
+
       const restartPractice = () => {
         setReviewQueue(buildInitialQueue(cards));
         setStats({ again: 0, hard: 0, good: 0, easy: 0 });
         setIsFlipped(false);
       };
 
-      // 語音
+      // 語音（Android 需等 voices 載入）
       const speak = useCallback((text) => {
         if (!text || !window.speechSynthesis) return;
         window.speechSynthesis.cancel();
-        const u = new SpeechSynthesisUtterance(text);
-        u.lang = 'en-US'; u.rate = 0.9;
-        window.speechSynthesis.speak(u);
+
+        const doSpeak = () => {
+          const u = new SpeechSynthesisUtterance(text);
+          // 優先選英文聲音
+          const voices = window.speechSynthesis.getVoices();
+          const engVoice = voices.find(v => v.lang.startsWith('en'));
+          if (engVoice) u.voice = engVoice;
+          u.lang = 'en-US';
+          u.rate = 0.9;
+          window.speechSynthesis.speak(u);
+        };
+
+        const voices = window.speechSynthesis.getVoices();
+        if (voices.length > 0) {
+          doSpeak();
+        } else {
+          // Android 第一次需要等 voiceschanged 事件
+          window.speechSynthesis.addEventListener('voiceschanged', doSpeak, { once: true });
+        }
       }, []);
 
       const playCurrentAudio = useCallback(() => {
@@ -299,15 +364,34 @@
       if (cards.length === 0) {
         return (
           <div className="min-h-screen flex flex-col items-center justify-center p-6">
-            <div className="bg-white p-10 rounded-2xl shadow-xl max-w-md w-full text-center border border-slate-100">
-              <div className="w-20 h-20 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+            <div className="bg-white p-8 rounded-2xl shadow-xl max-w-md w-full text-center border border-slate-100">
+              <div className="w-20 h-20 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-5 shadow-inner">
                 <i className="ph-fill ph-book-open text-[40px]"></i>
               </div>
-              <h1 className="text-2xl font-bold mb-2">間隔重複學習卡 (SRS)</h1>
-              <p className="text-slate-500 mb-8">請匯入您的單字卡 CSV 檔案開始學習</p>
+              <h1 className="text-2xl font-bold mb-1">間隔重複學習卡 (SRS)</h1>
+              <p className="text-slate-500 mb-6 text-sm">選擇單字庫或匯入自訂 CSV</p>
+
+              {/* 伺服器上的 CSV 清單 */}
+              <div className="space-y-2 mb-4">
+                {SERVER_CSVS.map((entry) => (
+                  <button key={entry.label} onClick={() => loadFromServer(entry)} disabled={loadingServer}
+                    className="flex items-center w-full bg-indigo-50 hover:bg-indigo-100 text-indigo-700 py-3 px-4 rounded-xl font-medium transition-colors active:scale-95 duration-200 disabled:opacity-50">
+                    <i className="ph-bold ph-cloud-arrow-down mr-3 text-[18px]"></i>
+                    <span className="text-sm">{entry.label}</span>
+                    {loadingServer && <i className="ph-bold ph-spinner-gap ml-auto animate-spin text-[16px]"></i>}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-3 my-4">
+                <div className="flex-1 h-px bg-slate-200"></div>
+                <span className="text-xs text-slate-400">或</span>
+                <div className="flex-1 h-px bg-slate-200"></div>
+              </div>
+
               <button onClick={() => fileInputRef.current?.click()}
-                className="flex items-center justify-center w-full bg-indigo-600 hover:bg-indigo-700 text-white py-4 px-6 rounded-xl font-medium transition-colors shadow-md active:scale-95 duration-200">
-                <i className="ph-bold ph-upload-simple mr-2 text-[20px]"></i>匯入 CSV 檔案
+                className="flex items-center justify-center w-full bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 px-6 rounded-xl font-medium transition-colors active:scale-95 duration-200">
+                <i className="ph-bold ph-upload-simple mr-2 text-[18px]"></i>從裝置匯入 CSV
               </button>
               <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
             </div>
@@ -584,6 +668,16 @@
 
     const root = ReactDOM.createRoot(document.getElementById('root'));
     root.render(<App />);
+  </script>
+
+  <!-- Service Worker 註冊 -->
+  <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./sw.js')
+          .catch((err) => console.warn('SW 註冊失敗:', err));
+      });
+    }
   </script>
 </body>
 </html>
