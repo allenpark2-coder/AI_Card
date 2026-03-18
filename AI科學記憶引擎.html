@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SRS 單字學習卡 App</title>
+
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/@phosphor-icons/web"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+  <style>
+    @keyframes fadeInZoom {
+      0% { opacity: 0; transform: scale(0.95); }
+      100% { opacity: 1; transform: scale(1); }
+    }
+    .animate-fade-in-zoom {
+      animation: fadeInZoom 0.25s ease-out forwards;
+    }
+    .perspective-1000 {
+      perspective: 1000px;
+    }
+    body {
+      -webkit-font-smoothing: antialiased;
+    }
+  </style>
+</head>
+<body class="bg-slate-50 text-slate-800">
+
+  <div id="root"></div>
+
+  <script type="text/babel">
+    const { useState, useEffect, useCallback, useRef } = React;
+
+    const loadState = (key, defaultValue) => {
+      try {
+        const saved = localStorage.getItem(key);
+        if (saved !== null) return JSON.parse(saved);
+      } catch (e) {
+        console.error("載入記憶失敗", e);
+      }
+      return defaultValue;
+    };
+
+    const today = () => new Date().toISOString().split('T')[0];
+
+    // ── SM-2 算法 ──────────────────────────────────────────────
+    // quality: 0=Again, 2=Hard, 4=Good, 5=Easy
+    const applySM2 = (card, quality) => {
+      let { easeFactor = 2.5, interval = 0, repetitions = 0 } = card;
+
+      if (quality < 3) {
+        repetitions = 0;
+        interval = 1;
+      } else {
+        if (repetitions === 0) interval = 1;
+        else if (repetitions === 1) interval = 6;
+        else interval = Math.round(interval * easeFactor);
+        repetitions += 1;
+      }
+
+      easeFactor = easeFactor + (0.1 - (5 - quality) * (0.08 + (5 - quality) * 0.02));
+      easeFactor = Math.max(1.3, Math.round(easeFactor * 1000) / 1000);
+
+      const due = new Date();
+      due.setDate(due.getDate() + interval);
+
+      return { ...card, easeFactor, interval, repetitions, dueDate: due.toISOString().split('T')[0] };
+    };
+
+    const intervalLabel = (card, action) => {
+      if (action === 'again') return '明天';
+      const qualityMap = { hard: 2, good: 4, easy: 5 };
+      const sim = applySM2(card, qualityMap[action]);
+      const d = sim.interval;
+      if (d <= 1) return '明天';
+      if (d < 7)  return `${d} 天`;
+      if (d < 30) return `${Math.round(d / 7)} 週`;
+      return `${Math.round(d / 30)} 個月`;
+    };
+    // ────────────────────────────────────────────────────────────
+
+    const buildInitialQueue = (cardList) => {
+      const t = today();
+      return cardList.filter(c => !c.dueDate || c.dueDate <= t);
+    };
+
+    const App = () => {
+      const [cards, setCards] = useState(() => loadState('srs_cards', []));
+
+      const [reviewQueue, setReviewQueue] = useState(() => {
+        const savedCards = loadState('srs_cards', []);
+        if (savedCards.length === 0) return [];
+        const t = today();
+        const lastDate = localStorage.getItem('srs_lastDate');
+        // 同一天：恢復上次 session 的 queue（保留 Again 卡的位置）
+        if (lastDate === t) return loadState('srs_reviewQueue', buildInitialQueue(savedCards));
+        // 新的一天：重新計算到期卡片
+        return buildInitialQueue(savedCards);
+      });
+
+      const [isFlipped, setIsFlipped] = useState(false);
+      const [fileName, setFileName] = useState(() => {
+        try { return localStorage.getItem('srs_fileName') || ''; } catch(e) { return ''; }
+      });
+      const [stats, setStats] = useState(() => loadState('srs_stats', { again: 0, hard: 0, good: 0, easy: 0 }));
+      const [showInfo, setShowInfo] = useState(false);
+
+      const fileInputRef = useRef(null);
+
+      useEffect(() => {
+        try {
+          if (cards.length > 0) {
+            localStorage.setItem('srs_cards', JSON.stringify(cards));
+            localStorage.setItem('srs_reviewQueue', JSON.stringify(reviewQueue));
+            localStorage.setItem('srs_stats', JSON.stringify(stats));
+            localStorage.setItem('srs_fileName', fileName);
+            localStorage.setItem('srs_lastDate', today());
+          }
+        } catch (e) {
+          console.error("儲存記憶失敗", e);
+        }
+      }, [cards, reviewQueue, stats, fileName]);
+
+      // 解析 CSV
+      const parseCSV = (csvText) => {
+        const rows = [];
+        let row = [], currentString = '', inQuotes = false;
+        for (let i = 0; i < csvText.length; i++) {
+          const char = csvText[i], nextChar = csvText[i + 1];
+          if (char === '"' && inQuotes && nextChar === '"') { currentString += '"'; i++; }
+          else if (char === '"') { inQuotes = !inQuotes; }
+          else if (char === ',' && !inQuotes) { row.push(currentString); currentString = ''; }
+          else if ((char === '\n' || char === '\r') && !inQuotes) {
+            if (char === '\r' && nextChar === '\n') i++;
+            row.push(currentString);
+            if (row.length >= 2) rows.push(row);
+            row = []; currentString = '';
+          } else { currentString += char; }
+        }
+        if (currentString || row.length > 0) { row.push(currentString); if (row.length >= 2) rows.push(row); }
+
+        return rows.filter(r => r[0] && r[0].trim() !== '').map(row => {
+          const frontText = row[0].trim();
+          const backText  = row[1] ? row[1].trim() : '';
+          const lines = backText.split(/\r?\n/).filter(l => l.trim() !== '');
+          let exampleEng = '', currentSection = '';
+          const processedLines = [];
+          for (const line of lines) {
+            const t = line.trim();
+            if (/^【.*】$/.test(t)) { currentSection = t; continue; }
+            const isExample = currentSection.includes('例句');
+            if (isExample && !exampleEng) exampleEng = t.split(/[\(（]/)[0].trim();
+            processedLines.push({ text: t, isExample });
+          }
+          return { front: frontText, backLines: processedLines, exampleEng };
+        });
+      };
+
+      const handleFileUpload = (event) => {
+        const file = event.target.files[0];
+        if (!file) return;
+        setFileName(file.name);
+        const reader = new FileReader();
+        reader.onload = (e) => {
+          const parsedCards = parseCSV(e.target.result);
+          if (parsedCards.length === 0) { alert('無法解析 CSV 檔案，請確認格式是否正確。'); return; }
+
+          // 合併現有 SM-2 資料（以 front 為 key）
+          const existingCards = loadState('srs_cards', []);
+          const existingMap = {};
+          existingCards.forEach(c => { existingMap[c.front] = c; });
+
+          const mergedCards = parsedCards.map(card => {
+            const ex = existingMap[card.front];
+            return ex
+              ? { ...card, easeFactor: ex.easeFactor ?? 2.5, interval: ex.interval ?? 0, repetitions: ex.repetitions ?? 0, dueDate: ex.dueDate ?? null }
+              : { ...card, easeFactor: 2.5, interval: 0, repetitions: 0, dueDate: null };
+          });
+
+          setCards(mergedCards);
+          setReviewQueue(buildInitialQueue(mergedCards));
+          setStats({ again: 0, hard: 0, good: 0, easy: 0 });
+          setIsFlipped(false);
+        };
+        reader.readAsText(file);
+        event.target.value = null;
+      };
+
+      const restartPractice = () => {
+        setReviewQueue(buildInitialQueue(cards));
+        setStats({ again: 0, hard: 0, good: 0, easy: 0 });
+        setIsFlipped(false);
+      };
+
+      // 語音
+      const speak = useCallback((text) => {
+        if (!text || !window.speechSynthesis) return;
+        window.speechSynthesis.cancel();
+        const u = new SpeechSynthesisUtterance(text);
+        u.lang = 'en-US'; u.rate = 0.9;
+        window.speechSynthesis.speak(u);
+      }, []);
+
+      const playCurrentAudio = useCallback(() => {
+        if (reviewQueue.length === 0) return;
+        const c = reviewQueue[0];
+        if (!isFlipped) speak(c.front);
+        else if (c.exampleEng) speak(c.exampleEng);
+      }, [reviewQueue, isFlipped, speak]);
+
+      useEffect(() => {
+        if (reviewQueue.length > 0) playCurrentAudio();
+      }, [reviewQueue.length, isFlipped, playCurrentAudio]);
+
+      // 背景預載圖片
+      useEffect(() => {
+        if (reviewQueue.length === 0) return;
+        for (let i = 0; i < Math.min(4, reviewQueue.length); i++) {
+          const img = new window.Image();
+          img.src = `https://loremflickr.com/320/200/${encodeURIComponent(reviewQueue[i].front)}`;
+        }
+      }, [reviewQueue]);
+
+      // ── SRS 處理（含 SM-2）──────────────────────────────────
+      const processSRS = useCallback((action) => {
+        if (reviewQueue.length === 0) return;
+        const currentCard = reviewQueue[0];
+        const newQueue = [...reviewQueue.slice(1)];
+
+        setStats(prev => ({ ...prev, [action]: prev[action] + 1 }));
+        setIsFlipped(false);
+
+        if (action === 'again') {
+          // 放回第 2 位，今天繼續練，不更新 dueDate
+          newQueue.splice(1, 0, currentCard);
+          setReviewQueue(newQueue);
+          return;
+        }
+
+        // Hard / Good / Easy → 套用 SM-2，從今日 queue 移除
+        const qualityMap = { hard: 2, good: 4, easy: 5 };
+        const updatedCard = applySM2(currentCard, qualityMap[action]);
+        setCards(prev => prev.map(c => c.front === updatedCard.front ? updatedCard : c));
+        setReviewQueue(newQueue);
+      }, [reviewQueue]);
+      // ────────────────────────────────────────────────────────
+
+      const handleSRSClick = (e, action) => { e.stopPropagation(); processSRS(action); };
+      const toggleFlip = useCallback(() => { if (!isFlipped) setIsFlipped(true); }, [isFlipped]);
+
+      // 快捷鍵
+      useEffect(() => {
+        const handleKeyDown = (e) => {
+          if (showInfo || reviewQueue.length === 0) return;
+          if (e.key === 'Enter')       { e.preventDefault(); playCurrentAudio(); }
+          else if (e.code === 'Space') { e.preventDefault(); toggleFlip(); }
+          else if (isFlipped) {
+            if (e.key === '1') { e.preventDefault(); processSRS('again'); }
+            else if (e.key === '2') { e.preventDefault(); processSRS('hard'); }
+            else if (e.key === '3') { e.preventDefault(); processSRS('good'); }
+            else if (e.key === '4') { e.preventDefault(); processSRS('easy'); }
+          }
+        };
+        window.addEventListener('keydown', handleKeyDown);
+        return () => window.removeEventListener('keydown', handleKeyDown);
+      }, [playCurrentAudio, isFlipped, reviewQueue.length, showInfo, processSRS, toggleFlip]);
+
+      // ── 計算統計資訊 ────────────────────────────────────────
+      const t = today();
+      const scheduledCount  = cards.filter(c => c.dueDate && c.dueDate > t).length;
+      const newCardCount     = cards.filter(c => !c.dueDate).length;
+
+      // 下次複習分佈（給完成畫面用）
+      const nextReviewDist = (() => {
+        const dist = {};
+        cards.forEach(c => {
+          if (c.dueDate && c.dueDate > t) {
+            dist[c.dueDate] = (dist[c.dueDate] || 0) + 1;
+          }
+        });
+        return Object.entries(dist).sort((a, b) => a[0].localeCompare(b[0])).slice(0, 5);
+      })();
+
+      const formatDate = (dateStr) => {
+        const d = new Date(dateStr + 'T00:00:00');
+        const diff = Math.round((d - new Date(t + 'T00:00:00')) / 86400000);
+        if (diff === 1) return '明天';
+        if (diff === 2) return '後天';
+        if (diff < 7)  return `${diff} 天後`;
+        if (diff < 14) return '下週';
+        return `${Math.round(diff / 7)} 週後`;
+      };
+      // ────────────────────────────────────────────────────────
+
+      // ── 渲染：上傳畫面 ───────────────────────────────────────
+      if (cards.length === 0) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-6">
+            <div className="bg-white p-10 rounded-2xl shadow-xl max-w-md w-full text-center border border-slate-100">
+              <div className="w-20 h-20 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+                <i className="ph-fill ph-book-open text-[40px]"></i>
+              </div>
+              <h1 className="text-2xl font-bold mb-2">間隔重複學習卡 (SRS)</h1>
+              <p className="text-slate-500 mb-8">請匯入您的單字卡 CSV 檔案開始學習</p>
+              <button onClick={() => fileInputRef.current?.click()}
+                className="flex items-center justify-center w-full bg-indigo-600 hover:bg-indigo-700 text-white py-4 px-6 rounded-xl font-medium transition-colors shadow-md active:scale-95 duration-200">
+                <i className="ph-bold ph-upload-simple mr-2 text-[20px]"></i>匯入 CSV 檔案
+              </button>
+              <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+            </div>
+          </div>
+        );
+      }
+
+      // ── 渲染：今日無到期卡（全部排程到未來）─────────────────
+      if (reviewQueue.length === 0 && scheduledCount > 0 && newCardCount === 0) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-6 animate-fade-in-zoom">
+            <div className="bg-white p-10 rounded-3xl shadow-xl max-w-md w-full text-center border border-slate-100">
+              <div className="w-24 h-24 bg-green-100 text-green-500 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+                <i className="ph-fill ph-calendar-check text-[48px]"></i>
+              </div>
+              <h1 className="text-2xl font-bold mb-1">今日複習完成！</h1>
+              <p className="text-slate-500 mb-6">所有單字都已安排好複習時間，好好休息吧</p>
+
+              <div className="bg-slate-50 p-5 rounded-2xl mb-6 space-y-2 border border-slate-100 text-left">
+                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">即將到期</h3>
+                {nextReviewDist.map(([date, count]) => (
+                  <div key={date} className="flex justify-between text-sm font-medium">
+                    <span className="text-slate-600">{formatDate(date)}</span>
+                    <span className="text-indigo-600 font-bold">{count} 張</span>
+                  </div>
+                ))}
+              </div>
+
+              <div className="flex gap-3">
+                <button onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 flex items-center justify-center bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-medium transition-colors active:scale-95 duration-200">
+                  <i className="ph-bold ph-upload-simple mr-2 text-[16px]"></i>匯入新檔
+                </button>
+                <button onClick={restartPractice}
+                  className="flex-1 flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-xl font-medium transition-colors shadow-md active:scale-95 duration-200">
+                  <i className="ph-bold ph-fast-forward mr-2 text-[16px]"></i>提前複習
+                </button>
+              </div>
+              <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+            </div>
+          </div>
+        );
+      }
+
+      // ── 渲染：全部完成（Easy 刷完）──────────────────────────
+      if (reviewQueue.length === 0 && cards.length > 0) {
+        return (
+          <div className="min-h-screen flex flex-col items-center justify-center p-6 animate-fade-in-zoom">
+            <div className="bg-white p-10 rounded-3xl shadow-xl max-w-md w-full text-center border border-slate-100">
+              <div className="w-24 h-24 bg-amber-100 text-amber-500 rounded-full flex items-center justify-center mx-auto mb-6 shadow-inner">
+                <i className="ph-fill ph-trophy text-[48px]"></i>
+              </div>
+              <h1 className="text-3xl font-bold mb-2 tracking-tight">完成練習！</h1>
+              <p className="text-slate-500 mb-6 font-medium">所有單字都已排入複習排程</p>
+
+              <div className="bg-slate-50 p-5 rounded-2xl mb-4 space-y-2 border border-slate-100 text-left">
+                <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">本次統計</h3>
+                {[['again','red','Again'], ['hard','orange','Hard'], ['good','green','Good'], ['easy','blue','Easy']].map(([k, color, label]) => (
+                  <div key={k} className="flex justify-between text-sm font-medium">
+                    <span className={`text-${color}-500 flex items-center gap-2`}>
+                      <div className={`w-2 h-2 rounded-full bg-${color}-500`}></div>{label}
+                    </span>
+                    <span className="text-slate-700">{stats[k]} 次</span>
+                  </div>
+                ))}
+              </div>
+
+              {nextReviewDist.length > 0 && (
+                <div className="bg-slate-50 p-5 rounded-2xl mb-6 space-y-2 border border-slate-100 text-left">
+                  <h3 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">下次複習</h3>
+                  {nextReviewDist.map(([date, count]) => (
+                    <div key={date} className="flex justify-between text-sm font-medium">
+                      <span className="text-slate-600">{formatDate(date)}</span>
+                      <span className="text-indigo-600 font-bold">{count} 張</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex gap-3">
+                <button onClick={() => fileInputRef.current?.click()}
+                  className="flex-1 flex items-center justify-center bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-medium transition-colors active:scale-95 duration-200">
+                  <i className="ph-bold ph-upload-simple mr-2 text-[16px]"></i>匯入新檔
+                </button>
+                <button onClick={restartPractice}
+                  className="flex-1 flex items-center justify-center bg-indigo-600 hover:bg-indigo-700 text-white py-3 rounded-xl font-medium transition-colors shadow-md active:scale-95 duration-200">
+                  <i className="ph-bold ph-arrows-clockwise mr-2 text-[16px]"></i>重新開始
+                </button>
+              </div>
+              <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+            </div>
+          </div>
+        );
+      }
+
+      // ── 渲染：學習主畫面 ────────────────────────────────────
+      const dueTotal = buildInitialQueue(cards).length || reviewQueue.length;
+      const progressPercentage = Math.max(0, ((dueTotal - reviewQueue.length) / dueTotal) * 100);
+      const currentCard = reviewQueue[0];
+
+      return (
+        <div className="min-h-screen flex flex-col items-center py-6 md:py-10 px-4 font-sans text-slate-800">
+
+          {/* 頂部資訊列 */}
+          <div className="max-w-xl w-full flex items-center gap-2 md:gap-3 mb-6 px-1">
+            <span className="flex-shrink-0 text-sm md:text-base font-bold text-slate-600 font-mono tracking-tighter">
+              {reviewQueue.length} / {dueTotal}
+            </span>
+
+            <div className="flex-shrink-0 flex items-center gap-1">
+              <span className="text-red-500 bg-red-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="Again">{stats.again}</span>
+              <span className="text-orange-500 bg-orange-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="Hard">{stats.hard}</span>
+              <span className="text-green-600 bg-green-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="Good">{stats.good}</span>
+              <span className="text-blue-500 bg-blue-50 px-1.5 py-0.5 rounded text-[10px] md:text-xs font-bold" title="Easy">{stats.easy}</span>
+            </div>
+
+            {/* 已排程數量 */}
+            {scheduledCount > 0 && (
+              <span className="flex-shrink-0 text-xs text-slate-400 font-medium hidden sm:flex items-center gap-1">
+                <i className="ph-bold ph-calendar-blank text-[13px]"></i>{scheduledCount} 已排程
+              </span>
+            )}
+
+            <div className="flex-1 bg-slate-200 rounded-full h-1.5 overflow-hidden shadow-inner min-w-[2rem]">
+              <div className="bg-indigo-500 h-full transition-all duration-500 ease-out" style={{ width: `${progressPercentage}%` }}></div>
+            </div>
+
+            <div className="flex-shrink-0 flex items-center gap-1.5">
+              <button onClick={() => fileInputRef.current?.click()}
+                className="text-slate-400 hover:text-indigo-600 bg-white shadow-sm border border-slate-200 hover:border-indigo-300 transition-colors p-1.5 rounded-full flex items-center justify-center"
+                title="重新匯入 CSV">
+                <i className="ph-bold ph-upload-simple text-[16px]"></i>
+              </button>
+              <button onClick={() => setShowInfo(true)}
+                className="text-slate-400 hover:text-indigo-600 bg-white shadow-sm border border-slate-200 hover:border-indigo-300 transition-colors p-1.5 rounded-full flex items-center justify-center"
+                title="說明與快捷鍵">
+                <i className="ph-bold ph-info text-[16px]"></i>
+              </button>
+            </div>
+          </div>
+          <input type="file" accept=".csv" ref={fileInputRef} onChange={handleFileUpload} className="hidden" />
+
+          {/* 學習卡主體 */}
+          <div className="max-w-xl w-full perspective-1000 flex-1 flex flex-col relative">
+            <div
+              onClick={toggleFlip}
+              className={`relative w-full bg-white rounded-2xl md:rounded-3xl shadow-[0_8px_30px_rgb(0,0,0,0.08)] border border-slate-100 min-h-[480px] max-h-[600px] transition-transform duration-300 hover:shadow-[0_8px_40px_rgb(0,0,0,0.12)] flex flex-col overflow-hidden group ${!isFlipped ? 'cursor-pointer' : ''}`}
+            >
+              {/* 正面 */}
+              {!isFlipped && (
+                <div className="flex-1 flex flex-col items-center justify-center p-8 animate-fade-in-zoom relative">
+                  <div className="flex items-center justify-center gap-4">
+                    <h2 className="text-5xl md:text-6xl font-bold text-slate-800 tracking-tight text-center break-words">
+                      {currentCard.front}
+                    </h2>
+                    <button onClick={(e) => { e.stopPropagation(); playCurrentAudio(); }}
+                      className="p-3 text-indigo-500 hover:bg-indigo-50 rounded-full transition-colors active:scale-90 flex-shrink-0 flex items-center justify-center"
+                      title="朗讀 (Enter)">
+                      <i className="ph-fill ph-speaker-high text-[32px]"></i>
+                    </button>
+                  </div>
+                  {/* SM-2 間隔資訊 */}
+                  {currentCard.dueDate && (
+                    <div className="absolute top-4 right-4 text-xs text-slate-400 flex items-center gap-1">
+                      <i className="ph-bold ph-calendar-blank text-[12px]"></i>
+                      {currentCard.repetitions > 0 ? `已複習 ${currentCard.repetitions} 次` : '新單字'}
+                    </div>
+                  )}
+                  <p className="absolute bottom-6 text-slate-400 text-xs md:text-sm tracking-widest uppercase flex items-center gap-2 opacity-60">
+                    <i className="ph-bold ph-arrow-counter-clockwise text-[14px]"></i> 點擊卡片 或按 <kbd className="px-1.5 py-0.5 bg-slate-100 rounded border border-slate-200 text-[10px] font-mono">Space</kbd> 顯示答案
+                  </p>
+                </div>
+              )}
+
+              {/* 背面 */}
+              {isFlipped && (
+                <div className="flex-1 flex flex-col bg-slate-800 text-slate-50 animate-fade-in-zoom h-full overflow-hidden">
+                  <div className="flex-1 p-4 md:p-6 flex flex-col overflow-hidden">
+                    <img
+                      src={`https://loremflickr.com/320/200/${encodeURIComponent(currentCard.front)}`}
+                      alt={currentCard.front}
+                      className="w-full h-32 md:h-40 object-cover rounded-xl mb-3 shadow-md bg-slate-700 flex-shrink-0"
+                    />
+                    <div className="space-y-1.5 overflow-y-auto pr-1 flex-1">
+                      {currentCard.backLines.map((lineObj, idx) => (
+                        <div key={idx} className={`${lineObj.isExample ? 'flex items-start gap-2 mt-2 p-2.5 bg-slate-700/60 rounded-lg shadow-sm' : 'text-slate-200 text-sm md:text-base leading-snug px-1'}`}>
+                          {lineObj.isExample ? (
+                            <>
+                              <button onClick={(e) => { e.stopPropagation(); speak(currentCard.exampleEng); }}
+                                className="p-1 mt-0.5 flex-shrink-0 text-indigo-400 hover:text-indigo-300 hover:bg-slate-600 rounded-full transition-colors active:scale-90 flex items-center justify-center"
+                                title="朗讀例句 (Enter)">
+                                <i className="ph-fill ph-speaker-high text-[18px]"></i>
+                              </button>
+                              <p className="text-slate-50 text-sm md:text-base tracking-wide leading-snug">{lineObj.text}</p>
+                            </>
+                          ) : (
+                            <p>{lineObj.text}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* SRS 按鈕（含下次複習提示）*/}
+                  <div className="p-3 md:p-4 bg-slate-900 border-t border-slate-700/50 flex-shrink-0">
+                    <div className="grid grid-cols-4 gap-2 md:gap-3">
+                      {[
+                        { action: 'again', color: 'red',    label: 'Again', key: '1' },
+                        { action: 'hard',  color: 'orange', label: 'Hard',  key: '2' },
+                        { action: 'good',  color: 'green',  label: 'Good',  key: '3' },
+                        { action: 'easy',  color: 'blue',   label: 'Easy',  key: '4' },
+                      ].map(({ action, color, label, key }) => (
+                        <button key={action} onClick={(e) => handleSRSClick(e, action)}
+                          className={`flex flex-col items-center justify-center py-2.5 md:py-3 rounded-xl bg-slate-800 text-${color}-400 hover:bg-${color}-500/10 hover:text-${color}-300 border border-slate-700 hover:border-${color}-500/30 transition-all active:scale-95 gap-0.5`}>
+                          <span className="font-bold text-sm md:text-base">{label}</span>
+                          <span className="text-[10px] text-slate-500 font-medium">{intervalLabel(currentCard, action)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* 說明視窗 */}
+          {showInfo && (
+            <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
+              <div className="bg-white rounded-2xl shadow-xl w-full max-w-md overflow-hidden animate-fade-in-zoom">
+                <div className="flex justify-between items-center p-5 border-b border-slate-100 bg-slate-50">
+                  <h3 className="font-bold text-slate-800 flex items-center gap-2">
+                    <i className="ph-fill ph-info text-indigo-600 text-[20px]"></i>操作說明與快捷鍵
+                  </h3>
+                  <button onClick={() => setShowInfo(false)}
+                    className="text-slate-400 hover:text-slate-600 bg-white hover:bg-slate-100 p-1.5 rounded-full transition-colors border border-slate-200 flex items-center justify-center">
+                    <i className="ph-bold ph-x text-[18px]"></i>
+                  </button>
+                </div>
+                <div className="p-6 space-y-6">
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">鍵盤快捷鍵</h4>
+                    <div className="grid grid-cols-2 gap-3 text-sm">
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-slate-700 px-2 py-1 rounded text-xs font-mono">Space</kbd> <span className="text-slate-600 font-medium">卡片翻面</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-slate-700 px-2 py-1 rounded text-xs font-mono">Enter</kbd> <span className="text-slate-600 font-medium">語音朗讀</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-red-600 px-2 py-1 rounded text-xs font-mono">1</kbd> <span className="text-red-500 font-medium">Again</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-orange-600 px-2 py-1 rounded text-xs font-mono">2</kbd> <span className="text-orange-500 font-medium">Hard</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-green-700 px-2 py-1 rounded text-xs font-mono">3</kbd> <span className="text-green-600 font-medium">Good</span></div>
+                      <div className="flex items-center gap-2"><kbd className="bg-slate-100 border border-slate-200 text-blue-600 px-2 py-1 rounded text-xs font-mono">4</kbd> <span className="text-blue-500 font-medium">Easy</span></div>
+                    </div>
+                  </div>
+                  <div>
+                    <h4 className="text-xs font-bold text-slate-400 uppercase tracking-widest mb-3">SM-2 間隔複習邏輯</h4>
+                    <ul className="space-y-3 text-sm text-slate-600 leading-relaxed">
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-red-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">Again：</strong>今天繼續練，排入第 2 位，不更新排程</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-orange-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">Hard：</strong>套用 SM-2，縮短間隔，降低熟悉度</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-green-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">Good：</strong>套用 SM-2，正常延長間隔</p></li>
+                      <li className="flex gap-2"><div className="w-2 h-2 rounded-full bg-blue-500 mt-1.5 flex-shrink-0"></div><p><strong className="text-slate-700">Easy：</strong>套用 SM-2，大幅延長間隔，提升熟悉度</p></li>
+                    </ul>
+                  </div>
+                </div>
+                <div className="p-4 border-t border-slate-100 bg-slate-50 text-center">
+                  <button onClick={() => setShowInfo(false)}
+                    className="bg-indigo-600 hover:bg-indigo-700 text-white px-6 py-2.5 rounded-xl font-medium transition-colors w-full active:scale-95 shadow-sm">
+                    我知道了
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
+        </div>
+      );
+    };
+
+    const root = ReactDOM.createRoot(document.getElementById('root'));
+    root.render(<App />);
+  </script>
+</body>
+</html>
